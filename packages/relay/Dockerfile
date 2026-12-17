@@ -1,5 +1,5 @@
-# --- build stage ---
-FROM node:24.22.0-alpine AS builder
+# --- shared base: toolchain + workspace manifests ---
+FROM node:24.22.0-alpine AS manifests
 WORKDIR /app
 
 # Required to compile native addons (re2) from source on Alpine (musl libc)
@@ -9,6 +9,20 @@ COPY package.json package-lock.json ./
 COPY packages/shared/package.json ./packages/shared/
 COPY packages/relay/package.json ./packages/relay/
 COPY packages/telescope/package.json ./packages/telescope/
+
+# --- production dependencies ---
+# Installed from the manifests alone, never after a source COPY: a source-only
+# change then reuses this stage, and the runtime node_modules layer copied from it
+# keeps its digest instead of re-shipping ~400MB on every pull.
+FROM manifests AS prod-deps
+RUN npm ci --omit=dev
+# npm nests a workspace's dependency under packages/<pkg>/node_modules when its
+# version conflicts with the hoisted tree (e.g. pino pinned to 10.3.1). Ensure both
+# directories exist so the runtime COPY below never fails when nothing is nested.
+RUN mkdir -p packages/shared/node_modules packages/relay/node_modules
+
+# --- build stage ---
+FROM manifests AS builder
 RUN npm ci
 
 COPY tsconfig.base.json ./
@@ -27,14 +41,6 @@ RUN npm run build -w packages/relay
 # Produces packages/telescope/dist/app.html — the bundled MCP Apps UI resource
 RUN npm run build -w packages/telescope
 
-# Strip dev dependencies in place so the runtime stage can copy node_modules
-# directly without needing build tools installed there.
-RUN npm prune --omit=dev
-# npm nests a workspace's dependency under packages/<pkg>/node_modules when its
-# version conflicts with the hoisted tree (e.g. pino pinned to 10.3.1). Ensure both
-# directories exist so the runtime COPY below never fails when nothing is nested.
-RUN mkdir -p packages/shared/node_modules packages/relay/node_modules
-
 # --- runtime stage ---
 FROM node:24.22.0-alpine
 WORKDIR /app
@@ -48,10 +54,11 @@ COPY package.json package-lock.json ./
 COPY packages/shared/package.json ./packages/shared/
 COPY packages/relay/package.json ./packages/relay/
 
-# Copy pruned node_modules from builder — includes compiled native addons (re2)
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/packages/shared/node_modules ./packages/shared/node_modules
-COPY --from=builder /app/packages/relay/node_modules ./packages/relay/node_modules
+# Production node_modules, built with the toolchain in prod-deps so the runtime
+# stage needs none — includes compiled native addons (re2)
+COPY --from=prod-deps /app/node_modules ./node_modules
+COPY --from=prod-deps /app/packages/shared/node_modules ./packages/shared/node_modules
+COPY --from=prod-deps /app/packages/relay/node_modules ./packages/relay/node_modules
 
 COPY --from=builder /app/packages/shared/dist ./packages/shared/dist
 COPY --from=builder /app/packages/relay/dist ./packages/relay/dist
@@ -60,8 +67,10 @@ COPY --from=builder /app/packages/telescope/dist/app.html ./packages/relay/ui/ap
 COPY packages/relay/prisma ./packages/relay/prisma
 COPY packages/relay/prisma.config.ts ./packages/relay/
 
-COPY packages/relay/docker-entrypoint.sh ./
-RUN chmod +x docker-entrypoint.sh && chown -R node:node /app
+COPY --chmod=755 packages/relay/docker-entrypoint.sh ./
+# No chown: /app stays root-owned and read-only to the node user (the relay
+# writes nothing there), and a chown -R would duplicate node_modules into a
+# second ~400MB layer.
 
 USER node
 
